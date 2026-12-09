@@ -1,5 +1,22 @@
 import sys
 import os
+
+# --- PyInstaller VLC Fix ---
+# We must set these environment variables BEFORE importing vlc so that 
+# python-vlc knows where to find the bundled DLLs when running as an .exe
+def resource_path(relative_path):
+    """ Get absolute path to resource, works for dev and for PyInstaller """
+    try:
+        # PyInstaller creates a temp folder and stores path in _MEIPASS
+        base_path = sys._MEIPASS
+    except Exception:
+        base_path = os.path.abspath(os.path.dirname(__file__))
+    return os.path.join(base_path, relative_path)
+
+if hasattr(sys, '_MEIPASS'):
+    os.environ['PYTHON_VLC_MODULE_PATH'] = sys._MEIPASS
+    os.environ['PYTHON_VLC_LIB_PATH'] = os.path.join(sys._MEIPASS, 'libvlc.dll')
+
 import json
 import vlc
 import subprocess
@@ -11,11 +28,11 @@ from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWebEngineCore import QWebEngineSettings
 from PyQt6.QtWebChannel import QWebChannel
 from PyQt6.QtCore import Qt, QUrl, QObject, pyqtSlot, pyqtSignal, QTimer, QFile, QIODevice, QEvent
-from PyQt6.QtGui import QShortcut, QKeySequence
+from PyQt6.QtGui import QShortcut, QKeySequence, QIcon, QCursor
+import ctypes
 
 def ensure_qwebchannel():
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    js_path = os.path.join(current_dir, "qwebchannel.js")
+    js_path = resource_path("qwebchannel.js")
     if not os.path.exists(js_path):
         qfile = QFile(":/qtwebchannel/qwebchannel.js")
         if qfile.open(QIODevice.OpenModeFlag.ReadOnly):
@@ -64,7 +81,7 @@ class VideoBackend(QObject):
     tracks_populated  = pyqtSignal(list, list, int, int)
     video_ended       = pyqtSignal()
     thumbnail_ready   = pyqtSignal(float, str)
-    subtitle_added    = pyqtSignal(str)   # NEW: emitted after external subtitle loads
+    subtitle_added    = pyqtSignal(str)
 
     def __init__(self, player, parent=None):
         super().__init__(parent)
@@ -73,10 +90,17 @@ class VideoBackend(QObject):
         self.threadpool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self.thumb_cache = {}
         self.last_thumb_time = -1
-        self._custom_subs = []   # [{"name": str, "path": str}]
-        self._custom_sub_id_base = 90000
-        self._is_muted = False   # ← add
-        self._current_proc = None   # ← add this
+        self._is_muted = False
+        self._current_proc = None
+
+    @pyqtSlot(bool)
+    def setCursorVisible(self, visible):
+        """Forces the OS cursor to hide/show, bypassing web focus issues"""
+        cursor = Qt.CursorShape.ArrowCursor if visible else Qt.CursorShape.BlankCursor
+        self.player.setCursor(cursor)
+        if hasattr(self.player, 'overlay'):
+            self.player.overlay.setCursor(cursor)
+            self.player.overlay.web_view.setCursor(cursor)
 
     @pyqtSlot()
     def openFileDialog(self):
@@ -94,59 +118,28 @@ class VideoBackend(QObject):
             "Subtitles (*.srt *.vtt *.ass *.ssa *.sub);;All (*)"
         )
         if filename:
-            basename = os.path.basename(filename)
-            # Avoid adding the same file twice
-            if not any(s['path'] == filename for s in self._custom_subs):
-                self._custom_subs.append({"name": basename, "path": filename})
+            # video_set_subtitle_file safely adds the subtitle track without messing up audio tracks
+            self.player.media_player.video_set_subtitle_file(filename)
+            # Let VLC process the file, then refresh the native track list
+            QTimer.singleShot(500, self._refresh_tracks)
 
-            # Apply the subtitle to VLC using the most reliable methods
-            self._apply_subtitle_to_vlc(filename)
-
-            # Determine the custom ID for the newly-selected subtitle
-            idx = next(i for i, s in enumerate(self._custom_subs) if s['path'] == filename)
-            selected_id = self._custom_sub_id_base + idx
-
-            # Give VLC a moment, then emit updated list to JS
-            QTimer.singleShot(300, lambda sid=selected_id: self._emit_subtitle_list(sid))
-
-    def _apply_subtitle_to_vlc(self, filepath):
-        """Apply a subtitle file to VLC using multiple methods for reliability."""
-        uri = Path(filepath).as_uri()   # file:///C:/path/to/sub.srt
-        # Method 1: add_slave (VLC 3.0+, most reliable, auto-selects)
-        try:
-            self.player.media_player.add_slave(0, uri, True)  # 0 = subtitle
-        except Exception:
-            pass
-        # Method 2: video_set_subtitle_file (legacy fallback) — needs RAW path, not URI
-        try:
-            self.player.media_player.video_set_subtitle_file(filepath)
-        except Exception:
-            pass
-
-    def _emit_subtitle_list(self, selected_custom_id):
-        """Emit merged subtitle list (VLC built-in tracks + our custom tracks) to JS."""
-        # Get VLC's built-in subtitle tracks
-        vlc_subs = []
-        try:
-            vlc_subs = [{"id": t[0], "name": t[1].decode('utf-8')}
-                        for t in self.player.media_player.video_get_spu_description()
-                        if t[0] != -1]
-        except Exception:
-            pass
-
-        # Build merged list: VLC tracks + custom tracks (always appended)
-        merged = list(vlc_subs)
-        for i, cs in enumerate(self._custom_subs):
-            custom_id = self._custom_sub_id_base + i
-            merged.append({"id": custom_id, "name": cs['name']})
-
-        self.subtitle_added.emit(json.dumps({"subs": merged, "current": selected_custom_id}))
+    def _refresh_tracks(self):
+        audio = [{"id": t[0], "name": t[1].decode('utf-8', errors='ignore')}
+                 for t in self.player.media_player.audio_get_track_description()]
+        subs  = [{"id": t[0], "name": t[1].decode('utf-8', errors='ignore')}
+                 for t in self.player.media_player.video_get_spu_description()
+                 if t[0] != -1]
+        
+        curr_audio = self.player.media_player.audio_get_track()
+        curr_sub   = self.player.media_player.video_get_spu()
+        
+        self.tracks_populated.emit(audio, subs, curr_audio, curr_sub)
+        self.subtitle_added.emit("Custom subtitle loaded")
 
     @pyqtSlot(str)
     def playFile(self, path):
         self.current_video_path = path
         self.thumb_cache.clear()
-        self._custom_subs.clear()   # reset custom subs for new video
         media = self.player.instance.media_new(path)
         self.player.media_player.set_media(media)
         self.player.media_player.play()
@@ -157,7 +150,6 @@ class VideoBackend(QObject):
     def togglePlay(self):
         state = self.player.media_player.get_state()
         if state == vlc.State.Ended:
-            # If the video ended, spacebar/play should restart it
             self.player.media_player.stop()
             self.player.media_player.play()
             self.state_changed.emit(True)
@@ -222,13 +214,7 @@ class VideoBackend(QObject):
 
     @pyqtSlot(int)
     def setSubtitleTrack(self, track_id):
-        if track_id >= self._custom_sub_id_base:
-            # Custom subtitle — re-apply the file to VLC
-            idx = track_id - self._custom_sub_id_base
-            if 0 <= idx < len(self._custom_subs):
-                self._apply_subtitle_to_vlc(self._custom_subs[idx]['path'])
-        elif track_id == -1:
-            # "Off" — disable subtitles
+        if track_id == -1:
             self.player.media_player.video_set_spu(-1)
         else:
             self.player.media_player.video_set_spu(track_id)
@@ -247,7 +233,6 @@ class VideoBackend(QObject):
             self.thumbnail_ready.emit(time_sec, self.thumb_cache[time_sec])
             return
 
-        # Kill any in-flight ffmpeg immediately — no point finishing a stale frame
         proc = self._current_proc
         if proc is not None:
             try:
@@ -258,15 +243,19 @@ class VideoBackend(QObject):
         def extract():
             if self.last_thumb_time != time_sec:
                 return
+            
+            # --- FFmpeg bundled path fix ---
+            ffmpeg_exe = resource_path("ffmpeg.exe")
+            if not os.path.exists(ffmpeg_exe):
+                ffmpeg_exe = "ffmpeg" # Fallback if not bundled
+                
             cmd = [
-                "ffmpeg", "-y",
-                "-probesize", "500000",      # 10× faster container probe (default is 5 MB)
-                "-analyzeduration", "0",     # skip stream analysis entirely
-                "-ss", str(time_sec),        # fast keyframe seek (before -i = demuxer seek)
+                ffmpeg_exe, "-y",
+                "-ss", str(time_sec),
                 "-i", self.current_video_path,
                 "-frames:v", "1",
-                "-vf", "scale=320:180:flags=lanczos",  # 2× render res, lanczos for sharpness
-                "-q:v", "2",                 # near-lossless JPEG (was 5, which is visibly blurry)
+                "-vf", "scale=320:-1",
+                "-q:v", "2",
                 "-f", "image2pipe", "-vcodec", "mjpeg", "-"
             ]
             try:
@@ -294,41 +283,6 @@ class VideoBackend(QObject):
 
         self.threadpool.submit(extract)
 
-    @pyqtSlot(float)
-    def requestThumbnail(self, time_sec):
-        if not self.current_video_path:
-            return
-        time_sec = round(time_sec)
-        self.last_thumb_time = time_sec
-        if time_sec in self.thumb_cache:
-            self.thumbnail_ready.emit(time_sec, self.thumb_cache[time_sec])
-            return
-
-        def extract():
-            if self.last_thumb_time != time_sec:
-                return
-            cmd = [
-                "ffmpeg", "-y", "-ss", str(time_sec), "-i", self.current_video_path,
-                "-vframes", "1", "-q:v", "5", "-s", "160x90",
-                "-f", "image2pipe", "-vcodec", "mjpeg", "-"
-            ]
-            try:
-                kwargs = {}
-                if sys.platform == "win32":
-                    kwargs['creationflags'] = 0x08000000
-                p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **kwargs)
-                out, _ = p.communicate()
-                if out and self.last_thumb_time == time_sec:
-                    b64 = base64.b64encode(out).decode('utf-8')
-                    data_url = f"data:image/jpeg;base64,{b64}"
-                    self.thumb_cache[time_sec] = data_url
-                    self.thumbnail_ready.emit(time_sec, data_url)
-            except Exception:
-                pass
-
-        self.threadpool.submit(extract)
-
-    # ── Window management slots ──────────────────────────────────────────────
 
     @pyqtSlot()
     def toggleFullscreen(self):
@@ -402,9 +356,9 @@ class UIOverlay(QWidget):
 class VideoPlayer(QMainWindow):
     def __init__(self):
         super().__init__()
-        # Always frameless — no OS chrome, ever. Fullscreen = setGeometry(screen). No DWM gaps.
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
         self.setWindowTitle("MX Player - Desktop Edition")
+        self.setWindowIcon(QIcon(resource_path("icon.ico")))
         self.setGeometry(100, 100, 1280, 720)
 
         self._is_fullscreen  = False
@@ -413,14 +367,13 @@ class VideoPlayer(QMainWindow):
         self.is_closing      = False
         self._drag_start_pos     = None
         self._drag_start_win_pos = None
-        self._handling_maximize  = False   # ← add this
+        self._handling_maximize  = False
 
         self.setContentsMargins(0, 0, 0, 0)
         self.setStyleSheet("QMainWindow { background-color: black; border: none; margin: 0px; padding: 0px; }")
         self.setStatusBar(None)
         self.setMenuBar(None)
 
-        # ── Global Keyboard Shortcuts for Win+Up / Win+Down ──
         self.shortcut_up = QShortcut(QKeySequence("Meta+Up"), self)
         self.shortcut_up.activated.connect(self._handle_meta_up)
 
@@ -449,15 +402,14 @@ class VideoPlayer(QMainWindow):
             "--drop-late-frames",
             "--no-keyboard-events",
             "--no-mouse-events",
-            # ── Subtitle font styling (matches classic TV/movie look) ──
             "--freetype-font=Arial",
-            "--freetype-rel-fontsize=18",       # proportional to video height
-            "--freetype-color=16777215",         # white (0xFFFFFF)
-            "--freetype-outline-thickness=4",    # clean black outline stroke
-            "--freetype-outline-color=0",        # black outline
-            "--freetype-shadow-opacity=180",     # subtle shadow for depth
-            "--freetype-shadow-color=0",         # black shadow
-            "--freetype-background-opacity=0",   # no background box
+            "--freetype-rel-fontsize=18",
+            "--freetype-color=16777215",
+            "--freetype-outline-thickness=4",
+            "--freetype-outline-color=0",
+            "--freetype-shadow-opacity=180",
+            "--freetype-shadow-color=0",
+            "--freetype-background-opacity=0",
         )
         self.media_player = self.instance.media_player_new()
         self.tracks_pushed = False
@@ -471,16 +423,22 @@ class VideoPlayer(QMainWindow):
         self.overlay = UIOverlay(self, self.backend)
         self.overlay.web_view.page().setWebChannel(self.channel)
 
-        current_dir = os.path.dirname(os.path.abspath(__file__))
-        html_path = os.path.join(current_dir, "index.html")
+        html_path = resource_path("index.html")
         self.overlay.web_view.setUrl(QUrl.fromLocalFile(html_path))
+        self.overlay.web_view.loadFinished.connect(self._on_load_finished)
 
         self.timer = QTimer(self)
         self.timer.setInterval(100)
         self.timer.timeout.connect(self.sync_with_frontend)
         self.timer.start()
 
-    # ── Fullscreen / maximize / drag ────────────────────────────────────────
+    def _on_load_finished(self, ok):
+        # Once HTML is loaded, check if the app was launched by double-clicking a video file
+        if ok and len(sys.argv) > 1:
+            files = [os.path.abspath(f) for f in sys.argv[1:] if os.path.exists(f)]
+            if files:
+                # Slight delay ensures the JS QWebChannel is fully connected before sending the file
+                QTimer.singleShot(500, lambda: self.backend.files_selected.emit(files))
 
     def toggleFullscreen(self):
         if self._is_fullscreen:
@@ -511,7 +469,6 @@ class VideoPlayer(QMainWindow):
         QTimer.singleShot(0, self.sync_overlay)
 
     def _applyMaximize(self):
-        # availableGeometry excludes taskbar — correct for a maximized frameless window
         self.setGeometry(self.screen().availableGeometry())
 
     def startDrag(self, screen_x, screen_y):
@@ -527,8 +484,6 @@ class VideoPlayer(QMainWindow):
         dy = screen_y - self._drag_start_pos[1]
         self.move(self._drag_start_win_pos[0] + dx, self._drag_start_win_pos[1] + dy)
 
-    # ── Custom Shortcut Handlers ────────────────────────────────────────────
-
     def _handle_meta_up(self):
         if not self._is_maximized:
             self.toggleMaximize()
@@ -539,15 +494,10 @@ class VideoPlayer(QMainWindow):
         else:
             self.showMinimized()
 
-    # ── Overlay sync ────────────────────────────────────────────────────────
-
     def sync_overlay(self):
         if not hasattr(self, 'overlay') or not self.isVisible():
             return
-        # Mirror main window geometry exactly — no screen() guessing, no DPI ambiguity
         self.overlay.setGeometry(self.geometry())
-
-    # ── Qt event overrides ──────────────────────────────────────────────────
 
     def changeEvent(self, event):
         if event.type() == QEvent.Type.WindowStateChange:
@@ -568,7 +518,6 @@ class VideoPlayer(QMainWindow):
         super().changeEvent(event)
 
     def keyPressEvent(self, event):
-        # Explicitly handle Win+Up and Win+Down since FramelessWindowHint disables OS snap
         if event.modifiers() == Qt.KeyboardModifier.MetaModifier:
             if event.key() == Qt.Key.Key_Up:
                 if not self._is_maximized:
@@ -615,8 +564,6 @@ class VideoPlayer(QMainWindow):
             self.overlay.close()
         super().closeEvent(event)
 
-    # ── Polling loop ────────────────────────────────────────────────────────
-
     def sync_with_frontend(self):
         state = self.media_player.get_state()
 
@@ -647,8 +594,18 @@ class VideoPlayer(QMainWindow):
 
 
 if __name__ == '__main__':
+    # Fixes the Alt+Tab Windows taskbar grouping issue
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("mxplayer.desktop.app")
+    except Exception:
+        pass
+
     ensure_qwebchannel()
     app = QApplication(sys.argv)
+    
+    # CRITICAL FIX for Alt+Tab Icon: We must set the icon on the QApplication itself!
+    app.setWindowIcon(QIcon(resource_path("icon.ico")))
+    
     player = VideoPlayer()
     player.show()
     sys.exit(app.exec())
