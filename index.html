@@ -375,7 +375,6 @@ document.addEventListener('DOMContentLoaded', () => {
     let isMaximized       = false;
     let showRemainingTime = false;
     let videoHasEnded     = false;
-    let currentHoverPercent = 0;
     let inactivityTimer, trackNotifTimer, volumeNotifTimer, panelHideTimer, isOverControls = false;
 
     // ── Element cache ────────────────────────────────────────────────────────
@@ -459,10 +458,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (isOverControls) return;
         el.videoContainer.classList.add('inactive');
         document.body.style.cursor = 'none';
+        if (backend) backend.setCursorVisible(false); // CRITICAL: forces the OS cursor to hide fully
     };
     const resetInactivityTimer = () => {
         el.videoContainer.classList.remove('inactive');
         document.body.style.cursor = '';
+        if (backend) backend.setCursorVisible(true);
         clearTimeout(inactivityTimer);
         inactivityTimer = setTimeout(hideControls, 1500);
     };
@@ -622,19 +623,16 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         });
 
+        // CRITICAL FIX: Since python backend already filters stale requests, we safely display whatever arrives. 
+        // This removes the aggressive Math.abs check that was dropping the thumbnail images!
         backend.thumbnail_ready.connect((timeSec, b64Url) => {
-            const hoverSec = totalDurationMs * currentHoverPercent / 1000;
-            if (Math.abs(hoverSec - timeSec) < 2.0) {
-                el.thumbImg.src = b64Url;
-                el.thumbImg.classList.remove('hidden');
-            }
+            el.thumbImg.src = b64Url;
+            el.thumbImg.classList.remove('hidden');
         });
 
-        // NEW: subtitle_added signal — rebuild only the subtitle list
-        backend.subtitle_added.connect((jsonStr) => {
-            const data = JSON.parse(jsonStr);
-            buildSubtitleList(data.subs, data.current);
-            showTrackNotification('Custom subtitle loaded');
+        // NEW: VLC auto-populates the track, so we just show the notification
+        backend.subtitle_added.connect((msg) => {
+            showTrackNotification(msg);
         });
 
         el.dropZone.onclick           = () => backend.openFileDialog();
@@ -711,7 +709,7 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
         const percent = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-        currentHoverPercent = percent;
+        
         el.tooltipTime.textContent = formatTime(totalDurationMs * percent);
 
         // Make visible before measuring — offsetWidth returns 0 when display:none
@@ -781,6 +779,7 @@ document.addEventListener('DOMContentLoaded', () => {
             clearTimeout(inactivityTimer);
             el.videoContainer.classList.remove('inactive');
             document.body.style.cursor = '';
+            if (backend) backend.setCursorVisible(true);
         });
         bar.addEventListener('mouseleave', () => {
             isOverControls = false;
